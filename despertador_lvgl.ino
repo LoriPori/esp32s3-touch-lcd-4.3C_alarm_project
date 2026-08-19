@@ -9,11 +9,15 @@
 #include <FS.h>
 #include <SD_MMC.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <time.h>
+#include <sys/time.h>
 #include "icons.h"
 
 // ================ Wi-Fi & OpenWeather ================
@@ -30,22 +34,57 @@ const char *OPENWEATHER_COUNTRY = "PT";
 
 #define WEATHER_UPDATE_INTERVAL_MS (15UL * 60UL * 1000UL)
 #define WIFI_CONNECT_TIMEOUT_MS    20000UL
+
+// ================ NTP (sincronizacao do RTC) ================
+// O PCF85063A continua a ser a fonte de tempo do relogio, mas passa a ser
+// acertado pela rede sempre que ha Wi-Fi.  Assim deixa de ser preciso gravar
+// a hora a mao e a deriva do cristal e corrigida periodicamente.
+#define NTP_SERVER_1 "pool.ntp.org"
+#define NTP_SERVER_2 "0.pt.pool.ntp.org"
+#define NTP_SERVER_3 "time.google.com"
+
+// Fuso horario de Portugal continental em formato POSIX TZ:
+// WET (UTC+0) no inverno, WEST (UTC+1) do ultimo domingo de marco ao ultimo
+// domingo de outubro.  O ESP32 trata sozinho da mudanca de hora.
+#define TZ_PORTUGAL "WET0WEST,M3.5.0/1,M10.5.0/2"
+
+#define NTP_WAIT_MS            10000UL              // espera maxima pela 1a resposta
+#define NTP_RESYNC_INTERVAL_MS (6UL * 60UL * 60UL * 1000UL)  // reacerta de 6 em 6 h
+
+#define WEATHER_LOCATION_MAX 48
+
 struct WeatherState {
     float temperature;
     // Ponteiro para uma das strings UTF-8 definidas em icons.h (macros WI_*).
-    // Cada string ocupa 3 bytes + '\0' e vive na flash; o ponteiro é sempre
-    // válido (ou NULL enquanto não há leitura válida).
+    // Cada string ocupa 3 bytes + '\0' e vive na flash; o ponteiro e sempre
+    // valido (ou NULL enquanto nao ha leitura valida).
     const char *icon;
     bool valid;
+    // Nome da localidade devolvida pela OpenWeather (ja em ASCII simples,
+    // porque as fontes Montserrat embutidas nao trazem glifos acentuados).
+    char location[WEATHER_LOCATION_MAX];
 };
 
 // A tarefa de rede e a tarefa de LVGL correm em cores diferentes.  Este
 // spinlock evita que a interface leia um estado meteorológico a meio de uma
 // atualização.
 static portMUX_TYPE weather_state_mux = portMUX_INITIALIZER_UNLOCKED;
-static WeatherState weather_state = {0.0f, NULL, false};
+static WeatherState weather_state = {0.0f, NULL, false, ""};
 
-// Servidor NTP e regra de fuso horário removidos (O RTC mantém o tempo de forma independente)
+// Localizacao a mostrar enquanto nao ha resposta valida da OpenWeather
+// (derivada de OPENWEATHER_CITY/OPENWEATHER_COUNTRY, com o %20 descodificado).
+static char fallback_location[WEATHER_LOCATION_MAX] = "";
+
+// ---- Passagem da hora NTP da tarefa de rede para a tarefa do LVGL ----
+// O acesso I2C ao RTC fica todo concentrado na tarefa do LVGL (update_clock);
+// a tarefa de rede limita-se a deixar aqui a data/hora obtida por NTP.
+static portMUX_TYPE ntp_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool ntp_pending = false;
+static datetime_t ntp_pending_dt;
+static volatile bool rtc_synced = false;
+// Hora atual em cache, para a tarefa de rede saber se e dia ou noite sem
+// precisar de tocar no barramento I2C.
+static volatile uint8_t ui_hour_cache = 12;
 
 // Fonte customizada (se falhar o arranque, substitui por &lv_font_montserrat_48)
 LV_FONT_DECLARE(ws_font_clock_90);
@@ -67,6 +106,11 @@ LV_FONT_DECLARE(ws_font_clock_120);
 
 // ================= LAYOUT =================
 #define SIDEBAR_W       200
+// Primeiro separador da barra lateral: fica abaixo do botao hamburger
+// (12 px de margem + 44 px de altura do botao + folga).
+#define SIDEBAR_BTN_TOP  76
+#define SIDEBAR_BTN_STEP 65
+#define SIDEBAR_BTN_Y(i) (SIDEBAR_BTN_TOP + (i) * SIDEBAR_BTN_STEP)
 #define SCREEN_W        800
 #define SCREEN_H        480
 #define ANIM_MS         220
@@ -208,6 +252,7 @@ static lv_obj_t *page_alarms_list;
 static lv_obj_t *page_alarm_edit;
 static lv_obj_t *page_weather;
 static lv_obj_t *label_weather_temp;
+static lv_obj_t *label_weather_location;
 static lv_obj_t *page_news;
 
 static lv_obj_t *alarm_overlay;
@@ -237,19 +282,96 @@ static lv_obj_t *topbar_batt_label;
 
 static lv_obj_t *alarms_list_container;
 
-static bool weather_credentials_configured(void)
+// O Wi-Fi e necessario tanto para a meteorologia como para o NTP, por isso a
+// verificacao das credenciais esta separada da chave da OpenWeather.
+static bool wifi_credentials_configured(void)
 {
-    return strcmp(WIFI_SSID, "YOUR_WIFI_SSID") != 0 &&
-           strcmp(WIFI_PASS, "YOUR_WIFI_PASSWORD") != 0 &&
-           strcmp(OPENWEATHER_API_KEY, "YOUR_OPENWEATHER_API_KEY") != 0;
+    return strcmp(WIFI_SSID, "YOUR_WIFI_SSID") != 0 && strcmp(WIFI_SSID, "MY_SSID") != 0 &&
+           strcmp(WIFI_PASS, "YOUR_WIFI_PASSWORD") != 0 && strcmp(WIFI_PASS, "WIFI_PASS") != 0;
 }
 
-static void weather_publish(float temperature, const char *icon, bool valid)
+static bool weather_credentials_configured(void)
 {
+    return wifi_credentials_configured() &&
+           strcmp(OPENWEATHER_API_KEY, "YOUR_OPENWEATHER_API_KEY") != 0 &&
+           strcmp(OPENWEATHER_API_KEY, "MY_API_KEY") != 0;
+}
+
+// As fontes Montserrat embutidas no LVGL so trazem ASCII (mais o simbolo de
+// grau e os LV_SYMBOL_*).  Nomes como "Povoa de Santa Iria" chegam da API em
+// UTF-8 com acentos, que apareceriam como caixas vazias -> converte-se para
+// ASCII simples antes de mostrar.
+static void utf8_to_ascii(const char *src_str, char *dst, size_t dst_size)
+{
+    static const char latin1_fold[] =
+        "AAAAAAAC" "EEEEIIII" "DNOOOOOx" "OUUUUYPs"
+        "aaaaaaac" "eeeeiiii" "dnooooo/" "ouuuuypy";
+
+    if (dst == NULL || dst_size == 0) return;
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)src_str; *p && o + 1 < dst_size; p++) {
+        if (*p < 0x80) {                                   // ASCII puro
+            dst[o++] = (char)*p;
+        } else if ((*p == 0xC3) && p[1] != '\0') {          // Latin-1 acentuado
+            dst[o++] = latin1_fold[p[1] & 0x3F];
+            p++;
+        } else if ((*p & 0xE0) == 0xC0 && p[1] != '\0') {   // outro par de 2 bytes
+            p++;
+        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {   // sequencia de 3 bytes
+            p += 2;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            p += 3;
+        }
+    }
+    dst[o] = '\0';
+}
+
+// Descodifica a cidade tal como ela esta escrita para o URL ("%20" -> espaco).
+static void url_decode(const char *src_str, char *dst, size_t dst_size)
+{
+    if (dst == NULL || dst_size == 0) return;
+    size_t o = 0;
+    for (const char *p = src_str; *p && o + 1 < dst_size; p++) {
+        if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            char hex[3] = {p[1], p[2], '\0'};
+            dst[o++] = (char)strtol(hex, NULL, 16);
+            p += 2;
+        } else if (*p == '+') {
+            dst[o++] = ' ';
+        } else {
+            dst[o++] = *p;
+        }
+    }
+    dst[o] = '\0';
+}
+
+// Monta "Cidade, PT" a partir das constantes de configuracao.
+static void build_fallback_location(void)
+{
+    char decoded[WEATHER_LOCATION_MAX] = "";
+    url_decode(OPENWEATHER_CITY, decoded, sizeof(decoded));
+
+    char plain[WEATHER_LOCATION_MAX] = "";
+    utf8_to_ascii(decoded, plain, sizeof(plain));
+
+    snprintf(fallback_location, sizeof(fallback_location), "%s, %s", plain, OPENWEATHER_COUNTRY);
+}
+
+// location == NULL mantem a ultima localizacao conhecida.
+static void weather_publish(float temperature, const char *icon, bool valid, const char *location)
+{
+    char plain[WEATHER_LOCATION_MAX];
+    bool has_location = (location != NULL && location[0] != '\0');
+    if (has_location) utf8_to_ascii(location, plain, sizeof(plain));
+
     portENTER_CRITICAL(&weather_state_mux);
     weather_state.temperature = temperature;
     weather_state.valid = valid;
     weather_state.icon = icon;
+    if (has_location) {
+        strncpy(weather_state.location, plain, sizeof(weather_state.location) - 1);
+        weather_state.location[sizeof(weather_state.location) - 1] = '\0';
+    }
     portEXIT_CRITICAL(&weather_state_mux);
 }
 
@@ -431,6 +553,17 @@ static void topbar_update(void)
         lv_label_set_text(label_weather_temp, temp_str);
     }
 
+    // Localizacao atual (texto dim, por baixo da temperatura da pagina
+    // METEOROLOGIA).  Usa o nome devolvido pela OpenWeather e, enquanto nao
+    // houver resposta valida, a cidade configurada no topo do ficheiro.
+    if (label_weather_location != NULL) {
+        const char *location = (weather.location[0] != '\0') ? weather.location : fallback_location;
+        char location_str[WEATHER_LOCATION_MAX + 8];
+        snprintf(location_str, sizeof(location_str), LV_SYMBOL_GPS "  %s",
+                 (location[0] != '\0') ? location : "Localizacao desconhecida");
+        lv_label_set_text(label_weather_location, location_str);
+    }
+
     if (weather.valid && weather.icon != NULL) {
         lv_label_set_text(topbar_weather_icon, weather.icon);
         lv_obj_clear_flag(topbar_weather_icon, LV_OBJ_FLAG_HIDDEN);
@@ -566,10 +699,12 @@ static void build_page_clock(lv_obj_t *parent)
     lv_obj_set_style_border_width(sidebar, 0, LV_PART_MAIN);
     lv_obj_clear_flag(sidebar, LV_OBJ_FLAG_SCROLLABLE);
 
-    create_sidebar_button(sidebar, LV_SYMBOL_BELL "  ALARMES", 30, sidebar_alarmes_cb);
-    create_sidebar_button(sidebar, LV_SYMBOL_IMAGE "  METEOROLOGIA", 95, sidebar_meteorologia_cb);
-    create_sidebar_button(sidebar, LV_SYMBOL_FILE "  NOTICIAS", 160, sidebar_noticias_cb);
-    create_sidebar_button(sidebar, LV_SYMBOL_SETTINGS "  DEFINICOES", 225, sidebar_definicoes_cb);
+    // Os separadores comecam abaixo do botao hamburger (12 + 44 px de altura
+    // + margem), caso contrario o primeiro ficava por baixo dele.
+    create_sidebar_button(sidebar, LV_SYMBOL_BELL "  ALARMES",       SIDEBAR_BTN_Y(0), sidebar_alarmes_cb);
+    create_sidebar_button(sidebar, LV_SYMBOL_IMAGE "  METEOROLOGIA", SIDEBAR_BTN_Y(1), sidebar_meteorologia_cb);
+    create_sidebar_button(sidebar, LV_SYMBOL_FILE "  NOTICIAS",      SIDEBAR_BTN_Y(2), sidebar_noticias_cb);
+    create_sidebar_button(sidebar, LV_SYMBOL_SETTINGS "  DEFINICOES", SIDEBAR_BTN_Y(3), sidebar_definicoes_cb);
 
     main_area = lv_obj_create(page_clock);
     lv_obj_set_size(main_area, SCREEN_W, SCREEN_H);
@@ -757,6 +892,13 @@ static void build_page_weather(lv_obj_t *parent) {
     lv_label_set_text(label_weather_temp, "--°C");
     lv_obj_set_style_text_font(label_weather_temp, &ws_font_clock_90, LV_PART_MAIN);
     lv_obj_set_style_text_color(label_weather_temp, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
+
+    // Localizacao atual, em texto dim, mesmo por baixo da temperatura.
+    label_weather_location = lv_label_create(weather_container);
+    lv_label_set_text(label_weather_location, LV_SYMBOL_GPS "  --");
+    lv_obj_set_style_text_font(label_weather_location, FONT_MEDIUM, LV_PART_MAIN);
+    lv_obj_set_style_text_color(label_weather_location, lv_color_hex(COLOR_TEXT_DIM), LV_PART_MAIN);
+    lv_obj_set_style_pad_top(label_weather_location, 12, LV_PART_MAIN);
 }
 
 static void build_page_news(lv_obj_t *parent) {
@@ -1220,11 +1362,32 @@ static void show_page(AppPage p)
     }
 }
 
+// Aplica ao PCF85063A a hora obtida por NTP.  Corre na tarefa do LVGL para
+// que todos os acessos I2C ao RTC venham do mesmo sitio.
+static void apply_pending_ntp_time(void)
+{
+    if (!ntp_pending) return;
+
+    datetime_t t;
+    portENTER_CRITICAL(&ntp_mux);
+    t = ntp_pending_dt;
+    ntp_pending = false;
+    portEXIT_CRITICAL(&ntp_mux);
+
+    PCF85063A_Set_All(t);
+    rtc_synced = true;
+    Serial.printf("RTC acertado por NTP: %04d-%02d-%02d %02d:%02d:%02d\n",
+                  t.year, t.month, t.day, t.hour, t.min, t.sec);
+}
+
 static void update_clock(lv_timer_t *timer)
 {
     (void)timer;
+    apply_pending_ntp_time();
+
     datetime_t now;
     PCF85063A_Read_now(&now);
+    ui_hour_cache = (uint8_t)now.hour;
 
     char buf[16];
     snprintf(buf, sizeof(buf), "%02d:%02d:%02d", now.hour, now.min, now.sec);
@@ -1327,68 +1490,136 @@ static bool connect_wifi(void)
     return true;
 }
 
+// Pede a hora por NTP e deixa-a pronta para a tarefa do LVGL escrever no RTC.
+// Devolve true quando obteve uma data plausivel.
+static bool ntp_sync_rtc(void)
+{
+    if (WiFi.status() != WL_CONNECTED) return false;
+
+    // configTzTime trata do fuso e do horario de verao automaticamente.
+    configTzTime(TZ_PORTUGAL, NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_3);
+
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo, NTP_WAIT_MS)) {
+        Serial.println("NTP: sem resposta dentro do tempo limite.");
+        return false;
+    }
+    if (timeinfo.tm_year + 1900 < 2024) {
+        Serial.println("NTP: data devolvida invalida, ignorada.");
+        return false;
+    }
+
+    datetime_t t;
+    t.year  = (int16_t)(timeinfo.tm_year + 1900);
+    t.month = (int8_t)(timeinfo.tm_mon + 1);
+    t.day   = (int8_t)timeinfo.tm_mday;
+    t.dotw  = (int8_t)timeinfo.tm_wday;   // 0 = domingo, igual ao PCF85063A
+    t.hour  = (int8_t)timeinfo.tm_hour;
+    t.min   = (int8_t)timeinfo.tm_min;
+    t.sec   = (int8_t)timeinfo.tm_sec;
+
+    portENTER_CRITICAL(&ntp_mux);
+    ntp_pending_dt = t;
+    ntp_pending = true;
+    portEXIT_CRITICAL(&ntp_mux);
+
+    Serial.printf("NTP: %04d-%02d-%02d %02d:%02d:%02d (a aguardar escrita no RTC)\n",
+                  t.year, t.month, t.day, t.hour, t.min, t.sec);
+    return true;
+}
+
 void weather_task(void *pvParameters)
 {
     (void)pvParameters;
+    uint32_t last_ntp_sync_ms = 0;
+    bool ntp_ever_synced = false;
 
-    if (!weather_credentials_configured()) {
-        Serial.println("Meteorologia desativada: preenche WIFI_SSID, WIFI_PASS e OPENWEATHER_API_KEY.");
+    if (!wifi_credentials_configured()) {
+        Serial.println("Wi-Fi desativado: preenche WIFI_SSID e WIFI_PASS (sem rede nao ha NTP nem meteorologia).");
+    } else if (!weather_credentials_configured()) {
+        Serial.println("Meteorologia desativada: preenche OPENWEATHER_API_KEY (o RTC continua a ser acertado por NTP).");
     }
 
     for (;;) {
-        if (!weather_credentials_configured()) {
-            weather_publish(0.0f, NULL, false);
-        } else if (!connect_wifi()) {
-            weather_publish(0.0f, NULL, false);
-        } else {
-            HTTPClient http;
-            WiFiClientSecure secure_client;
-            // A chave da API não deve circular em HTTP.  A ligação TLS usa
-            // validação "insecure" porque este projeto ainda não sincroniza
-            // a hora por NTP; sem uma hora válida o ESP32 rejeitaria o
-            // certificado por data.  Troca por um certificado CA se adicionares NTP.
-            secure_client.setInsecure();
-            const String url = String("https://api.openweathermap.org/data/2.5/weather?q=") +
-                               OPENWEATHER_CITY + "," + OPENWEATHER_COUNTRY +
-                               "&appid=" + OPENWEATHER_API_KEY + "&units=metric&lang=pt";
-
-            http.setConnectTimeout(10000);
-            http.setTimeout(10000);
-            // HTTP_CODE_NOT_CONNECTED não existe em todas as versões do core ESP32.
-            const int http_code = http.begin(secure_client, url) ? http.GET() : -1;
-
-            if (http_code == HTTP_CODE_OK) {
-                JsonDocument doc;
-                const DeserializationError json_error = deserializeJson(doc, http.getStream());
-
-                if (!json_error && doc["main"]["temp"].is<float>() &&
-                    doc["weather"][0]["id"].is<int>()) {
-                    const float temperature = doc["main"]["temp"].as<float>();
-                    const int weather_id = doc["weather"][0]["id"].as<int>();
-                    const char *owm_icon = doc["weather"][0]["icon"] | "";
-
-                    // A resposta já traz o estado dia/noite; usa o RTC só
-                    // como salvaguarda se esse campo estiver ausente.
-                    datetime_t now;
-                    PCF85063A_Read_now(&now);
-                    const bool is_night = strlen(owm_icon) >= 3 ?
-                                          owm_icon[strlen(owm_icon) - 1] == 'n' :
-                                          (now.hour < 7 || now.hour >= 20);
-                    const char *icon = weather_icon_for(weather_id, is_night);
-
-                    weather_publish(temperature, icon, true);
-                    Serial.printf("Tempo atualizado: %.1f C, OWM %d, noite=%d\n",
-                                  temperature, weather_id, (int)is_night);
-                } else {
-                    Serial.printf("Resposta OpenWeather inválida: %s\n", json_error.c_str());
-                    weather_publish(0.0f, NULL, false);
-                }
-            } else {
-                Serial.printf("OpenWeather respondeu HTTP %d\n", http_code);
-                weather_publish(0.0f, NULL, false);
-            }
-            http.end();
+        if (!wifi_credentials_configured() || !connect_wifi()) {
+            weather_publish(0.0f, NULL, false, NULL);
+            vTaskDelay(pdMS_TO_TICKS(WEATHER_UPDATE_INTERVAL_MS));
+            continue;
         }
+
+        // ---- 1) Acerto do RTC por NTP: no arranque e depois de 6 em 6 horas ----
+        if (!ntp_ever_synced || (millis() - last_ntp_sync_ms) >= NTP_RESYNC_INTERVAL_MS) {
+            if (ntp_sync_rtc()) {
+                ntp_ever_synced = true;
+                last_ntp_sync_ms = millis();
+            }
+        }
+
+        // ---- 2) Meteorologia (so se houver chave da OpenWeather) ----
+        if (!weather_credentials_configured()) {
+            weather_publish(0.0f, NULL, false, NULL);
+            vTaskDelay(pdMS_TO_TICKS(WEATHER_UPDATE_INTERVAL_MS));
+            continue;
+        }
+
+        HTTPClient http;
+        WiFiClientSecure secure_client;
+        // A chave da API nao deve circular em HTTP.  A validacao do certificado
+        // continua desativada para nao partir o arranque enquanto a primeira
+        // sincronizacao NTP nao acontece; com o RTC ja acertado (rtc_synced)
+        // podes trocar isto por setCACert().
+        secure_client.setInsecure();
+        const String url = String("https://api.openweathermap.org/data/2.5/weather?q=") +
+                           OPENWEATHER_CITY + "," + OPENWEATHER_COUNTRY +
+                           "&appid=" + OPENWEATHER_API_KEY + "&units=metric&lang=pt";
+
+        http.setConnectTimeout(10000);
+        http.setTimeout(10000);
+        // HTTP_CODE_NOT_CONNECTED nao existe em todas as versoes do core ESP32.
+        const int http_code = http.begin(secure_client, url) ? http.GET() : -1;
+
+        if (http_code == HTTP_CODE_OK) {
+            JsonDocument doc;
+            const DeserializationError json_error = deserializeJson(doc, http.getStream());
+
+            if (!json_error && doc["main"]["temp"].is<float>() &&
+                doc["weather"][0]["id"].is<int>()) {
+                const float temperature = doc["main"]["temp"].as<float>();
+                const int weather_id = doc["weather"][0]["id"].as<int>();
+                const char *owm_icon = doc["weather"][0]["icon"] | "";
+
+                // A resposta ja traz o estado dia/noite; a hora em cache
+                // (ui_hour_cache) serve so de salvaguarda, evitando tocar no
+                // barramento I2C a partir desta tarefa.
+                const bool is_night = strlen(owm_icon) >= 3 ?
+                                      owm_icon[strlen(owm_icon) - 1] == 'n' :
+                                      (ui_hour_cache < 7 || ui_hour_cache >= 20);
+                const char *icon = weather_icon_for(weather_id, is_night);
+
+                // Localizacao atual tal como a OpenWeather a devolve
+                // (ex.: "Vila Franca de Xira" + "PT").
+                const char *city = doc["name"] | "";
+                const char *country = doc["sys"]["country"] | "";
+                char location[WEATHER_LOCATION_MAX] = "";
+                if (city[0] != '\0' && country[0] != '\0') {
+                    snprintf(location, sizeof(location), "%s, %s", city, country);
+                } else if (city[0] != '\0') {
+                    snprintf(location, sizeof(location), "%s", city);
+                }
+
+                weather_publish(temperature, icon, true, location[0] ? location : NULL);
+                Serial.printf("Tempo atualizado: %.1f C, OWM %d, noite=%d, local=%s\n",
+                              temperature, weather_id, (int)is_night,
+                              location[0] ? location : "(config)");
+            } else {
+                Serial.printf("Resposta OpenWeather invalida: %s\n", json_error.c_str());
+                weather_publish(0.0f, NULL, false, NULL);
+            }
+        } else {
+            Serial.printf("OpenWeather respondeu HTTP %d\n", http_code);
+            weather_publish(0.0f, NULL, false, NULL);
+        }
+        http.end();
 
         vTaskDelay(pdMS_TO_TICKS(WEATHER_UPDATE_INTERVAL_MS));
     }
@@ -1403,6 +1634,9 @@ void setup()
     delay(500);
 
     Serial.println("--- A Iniciar Despertador LVGL ---");
+
+    // Nome da localidade a mostrar enquanto nao chega a resposta da API.
+    build_fallback_location();
 
     DEV_I2C_Init();
     IO_EXTENSION_Init();
